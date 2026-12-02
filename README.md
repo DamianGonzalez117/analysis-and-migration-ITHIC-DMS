@@ -338,3 +338,64 @@ y `created_by = migracion-<ddmmaa>@muhami.com`; los `INSERT` son idempotentes co
   se listan como advertencias en consola y en el encabezado del `.sql` (no se insertan).
 - Opciones: `--archivo RUTA` (por defecto el `_26.txt`), `--sql RUTA` (ruta de salida) y
   `--object-status UUID` (forzar el estado; por defecto se detecta el ACTIVO de la tabla).
+
+## Cuadre de Ahorro Azteca (script puntual)
+
+`data/entrada/ahorro_azteca/Ahorro_azteca.txt` es el export de ITHIC de las distribuciones
+de inversión del área **AHORRO AZTECA** (`BUA 116`), con una fila por distribución y saldo
+OI. Los scripts de `scripts/migracion_ahorro_azteca/` comparan ese archivo contra
+`core.contracts_investment_distributions`, `core.balances_contracts_oi` y los masters de
+cada contrato, y generan el SQL de cuadre.
+
+```bash
+# 1) Comparar contra DSM (solo lectura)
+bundle exec ruby scripts/migracion_ahorro_azteca/comparar_ahorro_azteca.rb
+bundle exec ruby scripts/migracion_ahorro_azteca/comparar_ahorro_azteca.rb \
+  --archivo data/entrada/ahorro_azteca/Ahorro_azteca.txt
+
+# 2) Generar el SQL de actualización/inserción (simula por defecto)
+bundle exec ruby scripts/migracion_ahorro_azteca/generar_sql_ahorro_azteca.rb
+bundle exec ruby scripts/migracion_ahorro_azteca/generar_sql_ahorro_azteca.rb \
+  --sql /ruta/salida.sql
+```
+
+El SQL se guarda en
+`/home/damiangonzalez/DataGripProjects/copan/Migraciones/Ahorro Azteca/<dd-mm-aa>/Ahorro Azteca <dd-mm-aa>.sql`
+y usa `created_by`, `updated_by` y `requested_by = migracion-<ddmmyy>@muahimi.com`.
+
+Reglas aplicadas:
+
+- La clave del archivo es `DISTRIBUTION_EXTERNAL_ID`; `CSC_UUID` es el
+  `contract_investment_distribution_id` de la distribución. Los totales se comparan
+  redondeados a 2 decimales; el porcentaje se compara con la precisión de ITHIC.
+- Compara `amount`, `percentage`, `blocked_amount`, `complement_amount`, el monto del master
+  y los tres montos del saldo OI (`investment_amount`, `consumption_investment_amount`,
+  `balance_investment_amount`).
+- Actualiza las distribuciones existentes, el master del archivo y los saldos OI. Inserta
+  las distribuciones y saldos faltantes. Los saldos existentes se buscan primero por
+  distribución (para cubrir los que tienen `external_id` nulo) y luego por `external_id`;
+  si el saldo existente no tiene `external_id`, se completa con el del archivo.
+- Inserta bitácora en `core.contract_investment_details` solo cuando cambia un monto
+  (distribución o master) y en las altas de distribución, con
+  `comments = 'Cuadre Ahorro Azteca vs ITHIC'` / `'Alta por cuadre Ahorro Azteca vs ITHIC'`.
+- El archivo trae filas repetidas para algunas distribuciones (mismo `CSC_UUID`, distinto
+  `BAL_EXTERNAL_ID`). Se usa la primera fila y se listan las demás como advertencia; no se
+  insertan saldos duplicados.
+- Las distribuciones `INACTIVO` en DSM se omiten y se reportan. Los contratos no se
+  actualizan (`AMOUNT`, `AMOUNT_REAL` solo se validan como advertencia).
+- Si un contrato tiene varios masters (`N_MASTER > 1`) se advierte cuál usa el archivo y
+  cuál tomaría la consulta DSM del master más reciente.
+- Si el propio archivo ITHIC trae `AMOUNT_AHORRO` distinto de `BAL_INVESTMENT_AMOUNT`, se
+  reporta como descuadre interno; el SQL reproduce los valores de ITHIC y el `bal_descuadre`
+  persistirá hasta que negocio decida cuál valor corregir.
+- `comparar_ahorro_azteca.rb` escribe
+  `data/reportes/ahorro_azteca/comparacion_ahorro_azteca-<dd-mm-aa>.md` y
+  `diferencias_ahorro_azteca-<dd-mm-aa>.csv`, y sale con código 2 si `NO CUADRA`.
+- `generar_sql_ahorro_azteca.rb` solo genera el `.sql` (no ejecuta). El script tiene
+  `BEGIN`/`COMMIT`, es idempotente en altas y guarda las bitácoras antes de los `UPDATE`
+  para no duplicarlas si se vuelve a ejecutar.
+
+Después de ejecutar el `.sql` en DataGrip, vuelve a correr
+`comparar_ahorro_azteca.rb`: debe reportar `CUADRA` (o
+`CUADRA vs ITHIC (con N descuadres internos ITHIC)` si el propio archivo trae
+`AMOUNT_AHORRO` distinto de `BAL_INVESTMENT_AMOUNT`).
