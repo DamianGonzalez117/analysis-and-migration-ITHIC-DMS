@@ -395,13 +395,6 @@ module MigracionAhorroAzteca
             "no se puede dar de alta la distribución #{registro[:distribution_ext]}"
     end
 
-    maestro = dsm[:maestros][registro[:master_ext]]
-    if maestro.nil?
-      advertencia(plan, :maestro_ausente, registro,
-                  "No existe la distribución master #{registro[:master_ext]} en DSM; " \
-                  "no se podrá cuadrar su monto")
-    end
-
     plan[:inserciones_distribucion] << { registro: registro, contrato: contrato }
     plan[:detalles_alta] << {
       uuid: registro[:distribution_uuid],
@@ -411,6 +404,7 @@ module MigracionAhorroAzteca
       comentario: "Alta por cuadre Ahorro Azteca vs ITHIC"
     }
     agregar_insercion_balance(plan, registro, distribucion: nil, contrato: contrato, dsm: dsm, origen: :alta)
+    procesar_maestro(plan, registro, dsm, old_aa: nil)
 
     if contrato["SHORT_NAME"].to_s != registro[:contrato_short_name].to_s
       advertencia(plan, :short_name_contrato, registro,
@@ -446,7 +440,7 @@ module MigracionAhorroAzteca
       end
     end
 
-    procesar_maestro(plan, registro, dsm)
+    procesar_maestro(plan, registro, dsm, old_aa: decimal(distribucion["AMOUNT"]))
     procesar_balance(plan, registro, distribucion, dsm)
   end
 
@@ -480,7 +474,7 @@ module MigracionAhorroAzteca
     cambios
   end
 
-  def procesar_maestro(plan, registro, dsm)
+  def procesar_maestro(plan, registro, dsm, old_aa:)
     maestro = dsm[:maestros][registro[:master_ext]]
     if maestro.nil?
       advertencia(plan, :maestro_ausente, registro,
@@ -495,19 +489,34 @@ module MigracionAhorroAzteca
     end
 
     anterior = r2(maestro["AMOUNT"])
-    nuevo = r2(registro[:amount_master])
-    return if anterior == nuevo
+    nuevo = r2(master_calculado(anterior, old_aa, registro[:amount]))
+    if anterior != nuevo
+      cambio = { anterior: anterior, nuevo: nuevo }
+      plan[:actualizaciones_maestro] << { registro: registro, maestro: maestro, cambio: cambio }
+      plan[:resumen_campos][:master_amount] += 1
+      plan[:detalles_maestro] << detalle_actualizacion(
+        uuid: maestro["CONTRACT_INVESTMENT_DISTRIBUTION_ID"],
+        status: maestro["OBJECT_STATUS_ID"],
+        cambio: cambio,
+        comentario: "Cuadre Ahorro Azteca vs ITHIC",
+        guard: :maestro
+      )
+    end
 
-    cambio = { anterior: anterior, nuevo: registro[:amount_master] }
-    plan[:actualizaciones_maestro] << { registro: registro, maestro: maestro, cambio: cambio }
-    plan[:resumen_campos][:master_amount] += 1
-    plan[:detalles_maestro] << detalle_actualizacion(
-      uuid: maestro["CONTRACT_INVESTMENT_DISTRIBUTION_ID"],
-      status: maestro["OBJECT_STATUS_ID"],
-      cambio: cambio,
-      comentario: "Cuadre Ahorro Azteca vs ITHIC",
-      guard: :maestro
-    )
+    monto_archivo = r2(registro[:amount_master])
+    return if monto_archivo == nuevo
+
+    advertencia(plan, :master_archivo, registro,
+                "AMOUNT_MASTER del archivo #{formatear(monto_archivo)}; la regla Ahorro Azteca calcula " \
+                "#{formatear(nuevo)} (master actual #{formatear(anterior)}, " \
+                "AA actual #{formatear(old_aa || BigDecimal('0'))}, AA nuevo #{formatear(registro[:amount])}). " \
+                "El UPDATE usa la regla, no el monto del archivo")
+  end
+
+  def master_calculado(master_actual, old_aa, new_aa)
+    positivo_actual = old_aa.nil? ? BigDecimal("0") : [old_aa, BigDecimal("0")].max
+    positivo_nuevo = [new_aa, BigDecimal("0")].max
+    master_actual + positivo_actual - positivo_nuevo
   end
 
   def procesar_balance(plan, registro, distribucion, dsm)
@@ -949,7 +958,8 @@ module MigracionAhorroAzteca
     maestro = actualizacion[:maestro]
     [
       "-- Master #{registro[:master_ext]} | contrato #{registro[:contrato_ext]} | " \
-      "#{formatear(actualizacion[:cambio][:anterior])} -> #{formatear(actualizacion[:cambio][:nuevo])} | " \
+      "regla #{formatear(actualizacion[:cambio][:anterior])} -> #{formatear(actualizacion[:cambio][:nuevo])} | " \
+      "AMOUNT_MASTER archivo #{formatear(registro[:amount_master])} | " \
       "UUID #{maestro['CONTRACT_INVESTMENT_DISTRIBUTION_ID']}",
       "UPDATE core.contracts_investment_distributions",
       "SET amount = #{lit(actualizacion[:cambio][:nuevo])},",
@@ -1108,9 +1118,11 @@ module MigracionAhorroAzteca
       plan[:actualizaciones_maestro].each do |actualizacion|
         registro = actualizacion[:registro]
         cambio = actualizacion[:cambio]
-        csv << ["MASTER", registro[:distribution_ext], registro[:contrato_ext], "amount_master",
+        csv << ["MASTER", registro[:distribution_ext], registro[:contrato_ext], "master_amount_regla",
                 formatear(cambio[:nuevo]), formatear(cambio[:anterior]),
-                formatear(cambio[:nuevo] - cambio[:anterior]), "Actualizar master #{registro[:master_ext]}"]
+                formatear(cambio[:nuevo] - cambio[:anterior]),
+                "Actualizar master #{registro[:master_ext]} con regla; " \
+                "AMOUNT_MASTER archivo=#{formatear(registro[:amount_master])}"]
       end
       plan[:actualizaciones_balance].each do |actualizacion|
         registro = actualizacion[:registro]
@@ -1262,14 +1274,15 @@ module MigracionAhorroAzteca
     lineas = []
     case tipo
     when :maestro
-      lineas << "| MASTER_EXTERNAL_ID | CONTRACT_EXTERNAL_ID | CAMPO | ITHIC | DSM | DIFERENCIA |"
-      lineas << "| --- | --- | --- | ---: | ---: | ---: |"
+      lineas << "| MASTER_EXTERNAL_ID | CONTRACT_EXTERNAL_ID | CAMPO | REGLA | DSM | DIFERENCIA | AMOUNT_MASTER ARCHIVO |"
+      lineas << "| --- | --- | --- | ---: | ---: | ---: | ---: |"
       actualizaciones.each do |actualizacion|
         registro = actualizacion[:registro]
         cambio = actualizacion[:cambio]
-        lineas << "| #{celda(registro[:master_ext])} | #{celda(registro[:contrato_ext])} | amount | " \
+        lineas << "| #{celda(registro[:master_ext])} | #{celda(registro[:contrato_ext])} | master_amount_regla | " \
                   "#{formatear(cambio[:nuevo])} | #{formatear(cambio[:anterior])} | " \
-                  "#{formatear(cambio[:nuevo] - cambio[:anterior])} |"
+                  "#{formatear(cambio[:nuevo] - cambio[:anterior])} | " \
+                  "#{formatear(registro[:amount_master])} |"
       end
     else
       lineas << "| DISTRIBUTION_EXTERNAL_ID | CONTRACT_EXTERNAL_ID | CAMPO | ITHIC | DSM | DIFERENCIA |"

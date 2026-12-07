@@ -371,7 +371,16 @@ Reglas aplicadas:
 - Compara `amount`, `percentage`, `blocked_amount`, `complement_amount`, el monto del master
   y los tres montos del saldo OI (`investment_amount`, `consumption_investment_amount`,
   `balance_investment_amount`).
-- Actualiza las distribuciones existentes, el master del archivo y los saldos OI. Inserta
+- El master **no** se actualiza con `AMOUNT_MASTER` del archivo. Se aplica la regla de
+  Ahorro Azteca:
+  - si la distribución AA no existe:
+    `master_nuevo = master_actual - max(AA_nuevo, 0)`
+  - si ya existe:
+    `master_nuevo = master_actual + max(AA_actual, 0) - max(AA_nuevo, 0)`
+
+  El `AMOUNT_MASTER` del archivo se conserva solo como referencia y se reporta cuando no
+  coincide con el valor calculado por la regla.
+- Actualiza las distribuciones existentes, el master calculado y los saldos OI. Inserta
   las distribuciones y saldos faltantes. Los saldos existentes se buscan primero por
   distribución (para cubrir los que tienen `external_id` nulo) y luego por `external_id`;
   si el saldo existente no tiene `external_id`, se completa con el del archivo.

@@ -120,7 +120,8 @@ module MigracionAhorroAzteca
           registro = actualizacion[:registro]
           cambio = actualizacion[:cambio]
           puts "  #{registro[:master_ext]} | contrato #{registro[:contrato_ext]} | " \
-               "ITHIC=#{formatear(cambio[:nuevo])} DSM=#{formatear(cambio[:anterior])}"
+               "REGLA=#{formatear(cambio[:nuevo])} DSM=#{formatear(cambio[:anterior])} " \
+               "AMOUNT_MASTER_ARCHIVO=#{formatear(registro[:amount_master])}"
         end
       end
 
