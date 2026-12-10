@@ -82,7 +82,7 @@ module MigracionMarcas
     inner join core.subsidiaries sub on sc.subsidiary_id = sub.subsidiary_id
     inner join core.relation_states_object_status re on sb.object_status_id = re.object_status_id
     where 1 = 1
-    and subsidiary_number =0
+    and sc.subsidiary_id = $1
     order by  cast(sb.external_id as integer) asc  , cast(sb.bra_id_external as integer) asc
   SQL
 
@@ -150,6 +150,59 @@ module MigracionMarcas
     end
 
     filas
+  end
+
+  def numero_subsidiaria(filas = marcas)
+    valores = filas.filter_map do |fila|
+      valor = fila["SUBSIDIARY_NUMBER"].to_s.strip
+      valor unless valor.empty?
+    end.uniq
+    numeros = valores.select { |valor| valor.match?(/\A\d+\z/) }
+    invalidos = valores - numeros
+
+    unless invalidos.empty?
+      warn "Aviso: filas con SUBSIDIARY_NUMBER no numérico en Marcas.txt: #{invalidos.join(', ')}"
+    end
+
+    if numeros.empty?
+      raise ErrorMigracion, "Marcas.txt no tiene SUBSIDIARY_NUMBER; no se puede determinar la subsidiaria"
+    end
+    if numeros.size > 1
+      raise ErrorMigracion, "Marcas.txt mezcla subsidiarias (#{numeros.join(', ')}); separa el archivo por subsidiaria"
+    end
+
+    numeros.first
+  end
+
+  def subsidiaria_archivo(base)
+    filas = marcas
+    numero = numero_subsidiaria(filas)
+    fila = base.consultar(
+      "select subsidiary_id, subsidiary_number, name from core.subsidiaries where subsidiary_number = $1",
+      [numero.to_i]
+    ).first
+    if fila.nil?
+      raise ErrorMigracion, "La subsidiaria #{numero} de Marcas.txt no existe en core.subsidiaries"
+    end
+
+    nombres = filas.filter_map do |registro|
+      nombre = registro["SUBSIDIARY_NAME"].to_s.strip
+      nombre unless nombre.empty?
+    end.uniq
+
+    {
+      id: fila["SUBSIDIARY_ID"],
+      numero: fila["SUBSIDIARY_NUMBER"],
+      nombre: nombres.first || fila["NAME"]
+    }
+  end
+
+  def subsidiaria_nacional?(subsidiaria)
+    subsidiaria[:numero].to_s == "0"
+  end
+
+  def marcas_subsidiaria(numero)
+    marcas.select { |fila| fila["SUBSIDIARY_NUMBER"].to_s.strip == numero.to_s }
   end
 
   def leer_filas_marcas
@@ -220,8 +273,8 @@ module MigracionMarcas
     filas
   end
 
-  def dsm(base)
-    base.consultar(CONSULTA)
+  def dsm(base, subsidiaria_id = SUBSIDIARIA_NACIONAL)
+    base.consultar(CONSULTA, [subsidiaria_id])
   end
 
   def comparar(registros_marcas, registros_dsm)
@@ -363,7 +416,7 @@ module MigracionMarcas
     [pares, existentes]
   end
 
-  def insert_customer_brand(customer_brand, customer_brand_id, marca_id)
+  def insert_customer_brand(customer_brand, customer_brand_id, marca_id, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     columnas = %w[
       customer_brand_id brand_id customer_id subsidiary_id object_status_id
       created_by updated_by created_at business_subsidiary_hierarchy_structure_id external_id description
@@ -372,7 +425,7 @@ module MigracionMarcas
       customer_brand_id,
       marca_id,
       uuid(customer_brand["CUSTOMER_ID"]),
-      uuid(customer_brand["SUBSIDIARY_ID"]),
+      subsidiaria_id,
       uuid(customer_brand["OBJECT_STATUS_ID"]),
       customer_brand["CREATED_BY"],
       usuario_migracion,
@@ -413,23 +466,21 @@ module MigracionMarcas
       "VALUES (#{valores.map { |valor| literal(valor) }.join(', ')});"
   end
 
-  def sentencias_insert(base, pares)
+  def sentencias_insert(base, pares, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     marca_id = marca_insert(base)
     if marca_id.nil?
       raise ErrorMigracion, "No existe en core.brands ni #{MARCA_SIN_MARCA} ni #{MARCA_ALTERNA}"
     end
 
     sentencias = []
-    pares.map do |par|
-      [uuid(par[:customer_brand]["CUSTOMER_ID"]), uuid(par[:customer_brand]["SUBSIDIARY_ID"])]
-    end.uniq.each do |customer_id, subsidiary_id|
-      shared = sentencia_shared(base, customer_id, subsidiary_id)
+    pares.map { |par| uuid(par[:customer_brand]["CUSTOMER_ID"]) }.uniq.each do |customer_id|
+      shared = sentencia_shared(base, customer_id, subsidiaria_id)
       sentencias << shared if shared
     end
 
     pares.each do |par|
       par[:customer_brand_id] = SecureRandom.uuid
-      sentencias << insert_customer_brand(par[:customer_brand], par[:customer_brand_id], marca_id)
+      sentencias << insert_customer_brand(par[:customer_brand], par[:customer_brand_id], marca_id, subsidiaria_id: subsidiaria_id)
     end
     pares.each do |par|
       sentencias << insert_sub_brand(par[:sub], par[:customer_brand_id], marca_id)
@@ -438,9 +489,9 @@ module MigracionMarcas
     sentencias
   end
 
-  def insert_customer_brand_idempotente(customer_brand, customer_brand_id, marca_id)
+  def insert_customer_brand_idempotente(customer_brand, customer_brand_id, marca_id, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     customer_id = uuid(customer_brand["CUSTOMER_ID"])
-    subsidiary_id = uuid(customer_brand["SUBSIDIARY_ID"])
+    subsidiary_id = subsidiaria_id
     columnas = %w[
       customer_brand_id brand_id customer_id subsidiary_id object_status_id
       created_by updated_by created_at business_subsidiary_hierarchy_structure_id external_id description
@@ -469,9 +520,9 @@ module MigracionMarcas
       ");"
   end
 
-  def update_customer_brand_updated_by(customer_brand, marca_id)
+  def update_customer_brand_updated_by(customer_brand, marca_id, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     customer_id = uuid(customer_brand["CUSTOMER_ID"])
-    subsidiary_id = uuid(customer_brand["SUBSIDIARY_ID"])
+    subsidiary_id = subsidiaria_id
 
     "UPDATE core.customers_brands " \
       "SET updated_by = #{literal(usuario_migracion)} " \
@@ -480,9 +531,9 @@ module MigracionMarcas
       "AND brand_id = #{literal(marca_id)};"
   end
 
-  def customer_brand_subquery(customer_brand, marca_id)
+  def customer_brand_subquery(customer_brand, marca_id, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     customer_id = uuid(customer_brand["CUSTOMER_ID"])
-    subsidiary_id = uuid(customer_brand["SUBSIDIARY_ID"])
+    subsidiary_id = subsidiaria_id
 
     "(SELECT customer_brand_id FROM core.customers_brands " \
       "WHERE customer_id = #{literal(customer_id)} " \
@@ -491,9 +542,9 @@ module MigracionMarcas
       "ORDER BY created_at ASC LIMIT 1)"
   end
 
-  def insert_sub_brand_idempotente(sub_brand, customer_brand, marca_id, customer_brand_id: nil)
+  def insert_sub_brand_idempotente(sub_brand, customer_brand, marca_id, customer_brand_id: nil, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     sub_brand_id = uuid(sub_brand["SUB_BRAND_ID"])
-    customer_brand_expr = customer_brand_id ? literal(customer_brand_id) : customer_brand_subquery(customer_brand, marca_id)
+    customer_brand_expr = customer_brand_id ? literal(customer_brand_id) : customer_brand_subquery(customer_brand, marca_id, subsidiaria_id: subsidiaria_id)
 
     columnas = %w[
       sub_brand_id name short_name description brand_id cat_brand_product_type_id
@@ -524,9 +575,9 @@ module MigracionMarcas
       ");"
   end
 
-  def update_sub_brand_updated_by(sub_brand, customer_brand, marca_id, customer_brand_id: nil)
+  def update_sub_brand_updated_by(sub_brand, customer_brand, marca_id, customer_brand_id: nil, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     sub_brand_id = uuid(sub_brand["SUB_BRAND_ID"])
-    customer_brand_expr = customer_brand_id ? literal(customer_brand_id) : customer_brand_subquery(customer_brand, marca_id)
+    customer_brand_expr = customer_brand_id ? literal(customer_brand_id) : customer_brand_subquery(customer_brand, marca_id, subsidiaria_id: subsidiaria_id)
 
     "UPDATE core.sub_brands " \
       "SET customer_brand_id = #{customer_brand_expr}, " \
@@ -534,32 +585,32 @@ module MigracionMarcas
       "WHERE sub_brand_id = #{literal(sub_brand_id)};"
   end
 
-  def sentencias_migracion_directa
+  def sentencias_migracion_directa(subsidiaria_id: SUBSIDIARIA_NACIONAL)
     marca_id = MARCA_SIN_MARCA
     pares = pares_fuente
     sentencias = []
 
     pares.each do |par|
       customer_brand_id = SecureRandom.uuid
-      sentencias << insert_customer_brand_idempotente(par[:customer_brand], customer_brand_id, marca_id)
-      sentencias << update_customer_brand_updated_by(par[:customer_brand], marca_id)
+      sentencias << insert_customer_brand_idempotente(par[:customer_brand], customer_brand_id, marca_id, subsidiaria_id: subsidiaria_id)
+      sentencias << update_customer_brand_updated_by(par[:customer_brand], marca_id, subsidiaria_id: subsidiaria_id)
     end
     pares.each do |par|
-      sentencias << insert_sub_brand_idempotente(par[:sub], par[:customer_brand], marca_id)
-      sentencias << update_sub_brand_updated_by(par[:sub], par[:customer_brand], marca_id)
+      sentencias << insert_sub_brand_idempotente(par[:sub], par[:customer_brand], marca_id, subsidiaria_id: subsidiaria_id)
+      sentencias << update_sub_brand_updated_by(par[:sub], par[:customer_brand], marca_id, subsidiaria_id: subsidiaria_id)
     end
 
     sentencias
   end
 
-  def clave_customer_brand(customer_brand, marca_id)
-    [uuid(customer_brand["CUSTOMER_ID"]), uuid(customer_brand["SUBSIDIARY_ID"]), marca_id]
+  def clave_customer_brand(customer_brand, marca_id, subsidiaria_id: SUBSIDIARIA_NACIONAL)
+    [uuid(customer_brand["CUSTOMER_ID"]), subsidiaria_id, marca_id]
   end
 
-  def customer_brand_ids_cuadre(base, pares, marca_id)
+  def customer_brand_ids_cuadre(base, pares, marca_id, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     pares.each_with_object({}) do |par, ids|
       customer_brand = par[:customer_brand]
-      clave = clave_customer_brand(customer_brand, marca_id)
+      clave = clave_customer_brand(customer_brand, marca_id, subsidiaria_id: subsidiaria_id)
       next if ids.key?(clave)
 
       existente = base.consultar(
@@ -574,47 +625,45 @@ module MigracionMarcas
     end
   end
 
-  def sentencias_cuadre(base)
+  def sentencias_cuadre(base, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     marca_id = marca_insert(base)
     if marca_id.nil?
       raise ErrorMigracion, "No existe en core.brands ni #{MARCA_SIN_MARCA} ni #{MARCA_ALTERNA}"
     end
 
-    pares = pares_fuente
-    customer_brand_ids = customer_brand_ids_cuadre(base, pares, marca_id)
+    sentencias_cuadre_pares(base, pares_fuente, marca_id, subsidiaria_id: subsidiaria_id)
+  end
+
+  def sentencias_cuadre_pares(base, pares, marca_id, subsidiaria_id: SUBSIDIARIA_NACIONAL)
+    customer_brand_ids = customer_brand_ids_cuadre(base, pares, marca_id, subsidiaria_id: subsidiaria_id)
     sentencias = []
 
-    pares.map do |par|
-      [uuid(par[:customer_brand]["CUSTOMER_ID"]), uuid(par[:customer_brand]["SUBSIDIARY_ID"])]
-    end.uniq.each do |customer_id, subsidiary_id|
-      shared = sentencia_shared(base, customer_id, subsidiary_id)
+    pares.map { |par| uuid(par[:customer_brand]["CUSTOMER_ID"]) }.uniq.each do |customer_id|
+      shared = sentencia_shared(base, customer_id, subsidiaria_id)
       sentencias << shared if shared
     end
 
     pares.each do |par|
-      par[:customer_brand_id] = customer_brand_ids[clave_customer_brand(par[:customer_brand], marca_id)]
-      sentencias << insert_customer_brand_idempotente(par[:customer_brand], par[:customer_brand_id], marca_id)
-      sentencias << update_customer_brand_updated_by(par[:customer_brand], marca_id)
+      par[:customer_brand_id] = customer_brand_ids[clave_customer_brand(par[:customer_brand], marca_id, subsidiaria_id: subsidiaria_id)]
+      sentencias << insert_customer_brand_idempotente(par[:customer_brand], par[:customer_brand_id], marca_id, subsidiaria_id: subsidiaria_id)
+      sentencias << update_customer_brand_updated_by(par[:customer_brand], marca_id, subsidiaria_id: subsidiaria_id)
     end
     pares.each do |par|
-      sentencias << insert_sub_brand_idempotente(par[:sub], par[:customer_brand], marca_id)
-      sentencias << update_sub_brand_updated_by(par[:sub], par[:customer_brand], marca_id)
+      sentencias << insert_sub_brand_idempotente(par[:sub], par[:customer_brand], marca_id, subsidiaria_id: subsidiaria_id)
+      sentencias << update_sub_brand_updated_by(par[:sub], par[:customer_brand], marca_id, subsidiaria_id: subsidiaria_id)
     end
 
     sentencias
   end
 
-  def resumen_cuadre(base, pares, marca_id)
+  def resumen_cuadre(base, pares, marca_id, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     shared_nuevos = 0
-    pares.map do |par|
-      [uuid(par[:customer_brand]["CUSTOMER_ID"]), uuid(par[:customer_brand]["SUBSIDIARY_ID"])]
-    end.uniq.each do |customer_id, subsidiary_id|
-      shared_nuevos += 1 if shared_existente(base, customer_id, subsidiary_id).nil?
+    pares.map { |par| uuid(par[:customer_brand]["CUSTOMER_ID"]) }.uniq.each do |customer_id|
+      shared_nuevos += 1 if shared_existente(base, customer_id, subsidiaria_id).nil?
     end
 
     claves_customer_brand = pares.map do |par|
-      customer_brand = par[:customer_brand]
-      [uuid(customer_brand["CUSTOMER_ID"]), uuid(customer_brand["SUBSIDIARY_ID"]), marca_id]
+      [uuid(par[:customer_brand]["CUSTOMER_ID"]), subsidiaria_id, marca_id]
     end.uniq
     customer_brands_nuevos = claves_customer_brand.count do |customer_id, subsidiary_id, brand_id|
       base.consultar(
@@ -636,7 +685,7 @@ module MigracionMarcas
     }
   end
 
-  def sentencias_update(base)
+  def sentencias_update(base, subsidiaria_id: SUBSIDIARIA_NACIONAL)
     requeridos = {
       SB_68159 => %w[68159 45661],
       SB_67226 => %w[67226],
@@ -673,7 +722,7 @@ module MigracionMarcas
     end
 
     sentencias = []
-    shared = sentencia_shared_nacional(base, CLIENTE_POSADAS)
+    shared = sentencia_shared(base, CLIENTE_POSADAS, subsidiaria_id)
     sentencias << shared if shared
 
     sentencias << "UPDATE core.sub_brands " \
@@ -702,19 +751,107 @@ module MigracionMarcas
     sentencias
   end
 
+  def sentencias_update_subsidiaria(base, subsidiaria)
+    filas = marcas_subsidiaria(subsidiaria[:numero])
+    existentes = sub_brands_por_uuid_archivo(base, filas)
+    sentencias = []
+    sin_sub_brand = []
+    conflictos = []
+    shared_agregados = Set.new
+
+    filas.each do |fila|
+      sub_brand_id = uuid(fila["SUB_BRAND"])
+      actual = sub_brand_id && existentes[sub_brand_id]
+      if actual.nil?
+        sin_sub_brand << fila
+        next
+      end
+
+      customer_id = actual["CUSTOMER_ID"].to_s
+      unless customer_id.empty?
+        clave = [customer_id, subsidiaria[:id]]
+        unless shared_agregados.include?(clave)
+          shared = sentencia_shared(base, customer_id, subsidiaria[:id])
+          sentencias << shared if shared
+          shared_agregados << clave
+        end
+      end
+
+      next unless sub_brand_requiere_actualizacion?(actual, fila)
+
+      conflicto = external_id_en_uso(base, fila["EXTERNAL_ID"], sub_brand_id)
+      if conflicto
+        conflictos << { fila: fila, actual: actual, conflicto: conflicto }
+        next
+      end
+
+      sentencias << update_sub_brand_desde_archivo(fila, sub_brand_id)
+    end
+
+    {
+      sentencias: sentencias,
+      sin_sub_brand: sin_sub_brand,
+      conflictos: conflictos,
+      actualizables: filas.size - sin_sub_brand.size
+    }
+  end
+
+  def sub_brands_por_uuid_archivo(base, filas)
+    ids = filas.filter_map { |fila| uuid(fila["SUB_BRAND"]) }.uniq
+    resultado = {}
+    ids.each_slice(500) do |lote|
+      base.consultar(
+        "select sb.sub_brand_id, sb.external_id, sb.name, sb.short_name, sb.bra_id_external, " \
+        "sb.customer_brand_id, cb.customer_id " \
+        "from core.sub_brands sb " \
+        "left join core.customers_brands cb on sb.customer_brand_id = cb.customer_brand_id " \
+        "where sb.sub_brand_id in (#{lote.map { |id| literal(id) }.join(', ')})"
+      ).each { |fila| resultado[fila["SUB_BRAND_ID"]] = fila }
+    end
+    resultado
+  end
+
+  def sub_brand_requiere_actualizacion?(actual, fila)
+    actual["EXTERNAL_ID"].to_s != fila["EXTERNAL_ID"].to_s ||
+      actual["NAME"].to_s != fila["SB_NAME"].to_s ||
+      actual["SHORT_NAME"].to_s != fila["SB_SHORT_NAME"].to_s ||
+      actual["BRA_ID_EXTERNAL"].to_s != fila["BRA_ID_EXTERNAL"].to_s
+  end
+
+  def external_id_en_uso(base, external_id, sub_brand_id)
+    base.consultar(
+      "select sub_brand_id, external_id from core.sub_brands " \
+      "where external_id = $1 and sub_brand_id <> $2 limit 1",
+      [external_id, sub_brand_id]
+    ).first
+  end
+
+  def update_sub_brand_desde_archivo(fila, sub_brand_id)
+    "UPDATE core.sub_brands " \
+      "SET external_id = #{literal(fila['EXTERNAL_ID'])}, " \
+      "name = #{literal(fila['SB_NAME'])}, " \
+      "short_name = #{literal(fila['SB_SHORT_NAME'])}, " \
+      "bra_id_external = #{literal(fila['BRA_ID_EXTERNAL'].to_i)}, " \
+      "updated_by = #{literal(usuario_migracion)} " \
+      "WHERE sub_brand_id = #{literal(sub_brand_id)};"
+  end
+
   def aplicar(base, sentencias)
     base.conexion.transaction do
       sentencias.each { |sql| base.ejecutar(sql) }
     end
   end
 
-  def escribir_sql(ruta, sentencias)
+  def escribir_sql(ruta, sentencias, subsidiaria = nil)
     FileUtils.mkdir_p(File.dirname(ruta))
     encabezado = [
       "-- Migración de marcas y sub-marcas",
       "-- Fecha: #{fecha_migracion}",
       "-- updated_by: #{usuario_migracion}"
     ]
+    if subsidiaria
+      encabezado << "-- Subsidiaria: #{subsidiaria[:numero]} #{subsidiaria[:nombre]} (#{subsidiaria[:id]})"
+    end
     contenido = (encabezado + ["BEGIN;"] + sentencias + ["COMMIT;"]).join("\n")
     File.write(ruta, "#{contenido}\n")
     puts "SQL generado: #{ruta}"
@@ -834,7 +971,7 @@ module MigracionMarcas
     end
   end
 
-  def escribir_reporte_comparacion(base, comparacion, detalle)
+  def escribir_reporte_comparacion(base, comparacion, detalle, subsidiaria = nil)
     FileUtils.mkdir_p(DIR_REPORTES)
 
     csv_faltantes = File.join(DIR_REPORTES, "faltantes_en_dsm.csv")
@@ -868,7 +1005,8 @@ module MigracionMarcas
     lineas << "# Comparación de marcas/submarcas ITHIC vs DSM"
     lineas << ""
     lineas << "- Archivo fuente: `data/entrada/marcas/Marcas.txt`"
-    lineas << "- Consulta DSM: `core.sub_brands` con `subsidiary_number = 0`"
+    numero = subsidiaria ? subsidiaria[:numero] : "0"
+    lineas << "- Consulta DSM: `core.sub_brands` con `subsidiary_number = #{numero}`"
     lineas << "- Fecha: #{Time.now.strftime('%Y-%m-%d %H:%M:%S')}"
     lineas << "- Conexión: `#{ENV['CONNECTION_STRING']}` / usuario `#{ENV['USER']}`"
     lineas << ""
@@ -930,7 +1068,7 @@ module MigracionMarcas
       lineas << ""
     end
 
-    if shared_nacional(base, CLIENTE_POSADAS).nil?
+    if subsidiaria && subsidiaria_nacional?(subsidiaria) && shared_nacional(base, CLIENTE_POSADAS).nil?
       lineas << "## Aviso sobre GRUPO POSADAS"
       lineas << ""
       lineas << "El cliente `#{CLIENTE_POSADAS}` no tiene `shared_customer` en **NACIONAL**. La consulta obtiene la subsidiaria desde `core.shared_customers`, así que los 5 sub_brands de Posadas no aparecerán en `subsidiary_number = 0` aunque existan en `core.sub_brands`."
@@ -957,8 +1095,8 @@ module MigracionMarcas
     ruta
   end
 
-  def verificar(base)
-    comparacion = comparar(marcas, dsm(base))
+  def verificar(base, subsidiaria_id = SUBSIDIARIA_NACIONAL)
+    comparacion = comparar(marcas, dsm(base, subsidiaria_id))
     puts
     imprimir_comparacion(comparacion)
     comparacion[:faltan].empty? && comparacion[:sobran].empty? && comparacion[:duplicados_dsm].empty?

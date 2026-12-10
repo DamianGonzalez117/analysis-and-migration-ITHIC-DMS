@@ -16,6 +16,8 @@ module MigracionMarcas
       base = nil
       begin
         base = conexion
+        subsidiaria = subsidiaria_archivo(base)
+        puts "Subsidiaria del archivo: #{subsidiaria[:numero]} #{subsidiaria[:nombre]} (#{subsidiaria[:id]})"
         pares = pares_fuente
         if pares.empty?
           puts "No hay registros en #{RUTA_CUSTOMER_BRANDS} ni #{RUTA_SUB_BRANDS}."
@@ -28,19 +30,20 @@ module MigracionMarcas
         end
 
         avisar_brand_id(pares, marca_id)
-        resumen = resumen_cuadre(base, pares, marca_id)
+        avisar_subsidiaria(pares, subsidiaria)
+        resumen = resumen_cuadre(base, pares, marca_id, subsidiaria_id: subsidiaria[:id])
         imprimir_resumen(pares, resumen)
 
-        sentencias = sentencias_cuadre(base)
+        sentencias = sentencias_cuadre(base, subsidiaria_id: subsidiaria[:id])
         puts "Sentencias: #{sentencias.size}"
         puts "updated_by: #{usuario_migracion}"
 
-        escribir_sql(opciones[:sql], sentencias) if opciones[:sql]
+        escribir_sql(opciones[:sql], sentencias, subsidiaria) if opciones[:sql]
 
         if opciones[:ejecutar]
           aplicar(base, sentencias)
           puts "\nCuadre aplicado."
-          ok = verificar(base)
+          ok = verificar(base, subsidiaria[:id])
           puts(ok ? "\nCUADRA: los datos coinciden." : "\nNO CUADRA: revisar el resultado.")
           ok ? 0 : 1
         else
@@ -66,6 +69,14 @@ module MigracionMarcas
       return if sub_brands.empty?
 
       puts "Aviso: sub_brands.txt usa brand_id #{sub_brands.join(', ')}; se usará #{marca_id}."
+    end
+
+    def avisar_subsidiaria(pares, subsidiaria)
+      ajenas = pares.map { |par| uuid(par[:customer_brand]["SUBSIDIARY_ID"]) }.uniq - [subsidiaria[:id]]
+      return if ajenas.empty?
+
+      puts "Aviso: customer_brands.txt usa subsidiaria(s) #{ajenas.join(', ')}; " \
+           "se usará #{subsidiaria[:id]} de Marcas.txt."
     end
 
     def imprimir_resumen(pares, resumen)

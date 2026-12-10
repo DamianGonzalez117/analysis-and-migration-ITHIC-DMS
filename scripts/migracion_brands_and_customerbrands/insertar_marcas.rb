@@ -16,7 +16,9 @@ module MigracionMarcas
       base = nil
       begin
         base = conexion
-        comparacion = comparar(marcas, dsm(base))
+        subsidiaria = subsidiaria_archivo(base)
+        puts "Subsidiaria del archivo: #{subsidiaria[:numero]} #{subsidiaria[:nombre]} (#{subsidiaria[:id]})"
+        comparacion = comparar(marcas, dsm(base, subsidiaria[:id]))
         imprimir_comparacion(comparacion)
         if comparacion[:faltan].empty?
           puts "\nNo hay external_id faltantes. Nada por insertar."
@@ -50,19 +52,19 @@ module MigracionMarcas
         if pares.any? { |par| par[:sub]["BRAND_ID"].downcase != marca_id }
           puts "Aviso: sub_brands.txt usa otro brand_id; se usará #{marca_id}."
         end
-        pares.select { |par| uuid(par[:customer_brand]["SUBSIDIARY_ID"]) != SUBSIDIARIA_NACIONAL }.each do |par|
-          puts "Aviso: #{par[:sub]['EXTERNAL_ID']} se inserta con la subsidiaria del archivo; " \
-               "la consulta lo incluirá por el shared_customer de NACIONAL."
+        pares.select { |par| uuid(par[:customer_brand]["SUBSIDIARY_ID"]) != subsidiaria[:id] }.each do |par|
+          puts "Aviso: #{par[:sub]['EXTERNAL_ID']} se inserta con la subsidiaria de Marcas.txt; " \
+               "la consulta lo incluirá por el shared_customer de #{subsidiaria[:nombre]}."
         end
 
-        sentencias = sentencias_insert(base, pares)
+        sentencias = sentencias_insert(base, pares, subsidiaria_id: subsidiaria[:id])
         imprimir_sentencias(sentencias)
-        escribir_sql(opciones[:sql], sentencias) if opciones[:sql]
+        escribir_sql(opciones[:sql], sentencias, subsidiaria) if opciones[:sql]
 
         if opciones[:ejecutar]
           aplicar(base, sentencias)
           puts "\nInserción aplicada."
-          ok = verificar(base)
+          ok = verificar(base, subsidiaria[:id])
           puts(ok ? "\nCUADRA: los datos coinciden." : "\nNO CUADRA: revisar el resultado.")
           ok ? 0 : 1
         else

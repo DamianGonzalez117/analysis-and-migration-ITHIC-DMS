@@ -232,11 +232,18 @@ Configuración de consumos (`data_config_consumption`, 1,344 filas):
 
 ## Migración de marcas y customer_brands (scripts puntuales)
 
-`data/entrada/marcas/Marcas.txt` (18,255 registros) es el export de submarcas de ITHIC.
-Los scripts de `scripts/migracion_brands_and_customerbrands/` lo comparan contra
-`core.sub_brands` (filtrado por `subsidiary_number = 0` vía `customers_brands` →
-`shared_customers` → `subsidiaries`) y aplican los faltantes. `customer_brands.txt` y
-`sub_brands.txt` contienen los 8 pares que se insertan en un entorno limpio.
+`data/entrada/marcas/Marcas.txt` es el export de submarcas de ITHIC. La subsidiaria se
+obtiene de su columna `SUBSIDIARY_NUMBER` (`0` = NACIONAL, `1` = JALISCO, etc.), se
+valida contra `core.subsidiaries` y se usa tanto en la consulta a DSM como en el SQL
+generado. Los scripts de `scripts/migracion_brands_and_customerbrands/` lo comparan
+contra `core.sub_brands` (vía `customers_brands` → `shared_customers` → `subsidiaries`)
+y aplican los faltantes. `customer_brands.txt` y `sub_brands.txt` siguen aportando las
+relaciones (`CUSTOMER_ID`, `CUSTOMER_BRAND_ID`, `brand_id`, etc.) para el alta; la
+subsidiaria de `customer_brands.txt` se reemplaza por la de `Marcas.txt`.
+
+La comparación y la verificación pueden hacerse solo con `Marcas.txt`. El alta de
+marcas que no existen en DSM sigue necesitando `customer_brands.txt` y `sub_brands.txt`,
+porque `Marcas.txt` no trae `CUSTOMER_ID`/`CUSTOMER_BRAND_ID`.
 
 ```bash
 # 1) Comparar contra DSM (solo lectura: no genera ni ejecuta SQL)
@@ -247,8 +254,10 @@ bundle exec ruby scripts/migracion_brands_and_customerbrands/comparar_marcas.rb
 bundle exec ruby scripts/migracion_brands_and_customerbrands/cuadrar_marcas.rb
 bundle exec ruby scripts/migracion_brands_and_customerbrands/cuadrar_marcas.rb --ejecutar
 
-# Base existente (QA): corrige los 6 sub_brands conocidos y crea el shared_customer
-# NACIONAL de GRUPO POSADAS si falta (simula por defecto)
+# Base existente: con NACIONAL corrige los 6 sub_brands conocidos y crea el
+# shared_customer de GRUPO POSADAS si falta; con otra subsidiaria actualiza los
+# sub_brands existentes y sus shared_customers, y reporta los que requieren alta
+# (simula por defecto)
 bundle exec ruby scripts/migracion_brands_and_customerbrands/actualizar_marcas.rb
 bundle exec ruby scripts/migracion_brands_and_customerbrands/actualizar_marcas.rb --ejecutar
 
@@ -259,21 +268,25 @@ bundle exec ruby scripts/migracion_brands_and_customerbrands/insertar_marcas.rb 
 
 Reglas aplicadas:
 
-- `comparar_marcas.rb` solo compara: no genera ni ejecuta SQL. Reporta faltantes, sobrantes,
-  `external_id` duplicados y diferencias de nombre/`short_name`; escribe
-  `data/reportes/marcas/comparacion_marcas.md`, `faltantes_en_dsm.csv` y
-  `diferencias_nombres.csv`, y sale con código 2 si `NO CUADRA`.
+- `comparar_marcas.rb` solo compara: no genera ni ejecuta SQL. Toma la subsidiaria de
+  `Marcas.txt`, reporta faltantes, sobrantes, `external_id` duplicados y diferencias de
+  nombre/`short_name`; escribe `data/reportes/marcas/comparacion_marcas.md`,
+  `faltantes_en_dsm.csv` y `diferencias_nombres.csv`, y sale con código 2 si `NO CUADRA`.
 - `cuadrar_marcas.rb` toma `customer_brands.txt` y `sub_brands.txt`, genera el SQL
   idempotente (shared_customer, INSERT de customer_brands/sub_brands y UPDATE del vínculo)
-  en `.../Migraciones/Marcas y SubMarcas Nacional/<dd-mm-aa>/`, con
-  `created_by = migracion@muhami.mx` y `updated_by = migracion-<ddmmaa>@muhami.mx`.
-  Simula por defecto; con `--ejecutar` aplica en una transacción y verifica (`CUADRA`).
-- `actualizar_marcas.rb` cambia el `external_id` de TENIS CHARLY de `45661` a `68159` y
-  enlaza los 6 `sub_brands` con sus `customer_brand_id`; aborta si los IDs esperados no
-  existen (en ese caso corresponde `insertar_marcas.rb`).
+  en `.../Migraciones/Marcas y SubMarcas Nacional/<dd-mm-aa>/`, usando la subsidiaria de
+  `Marcas.txt`, con `created_by = migracion@muhami.mx` y
+  `updated_by = migracion-<ddmmaa>@muhami.mx`. Simula por defecto; con `--ejecutar`
+  aplica en una transacción y verifica (`CUADRA`).
+- `actualizar_marcas.rb` para NACIONAL cambia el `external_id` de TENIS CHARLY de `45661`
+  a `68159` y enlaza los 6 `sub_brands` con sus `customer_brand_id`; aborta si los IDs
+  esperados no existen (en ese caso corresponde `insertar_marcas.rb`). Para otras
+  subsidiarias actualiza los `sub_brands` que ya existen (nombre, `short_name`,
+  `bra_id_external` y `external_id`) y asegura su `shared_customer`; los que no existen
+  se reportan para darlos de alta con `customer_brands.txt` y `sub_brands.txt`.
 - `insertar_marcas.rb` usa `MARCA_SIN_MARCA` (o `MARCA_ALTERNA`) como `brand_id` y empareja
-  `customer_brands.txt` con `sub_brands.txt` por posición. Si el `sub_brand_id` ya existe,
-  no inserta y sugiere `actualizar_marcas.rb`.
+  `customer_brands.txt` con `sub_brands.txt` por posición, usando la subsidiaria de
+  `Marcas.txt`. Si el `sub_brand_id` ya existe, no inserta y sugiere `actualizar_marcas.rb`.
 - Ambos comandos aceptan `--sql RUTA` (escribe el plan con `BEGIN`/`COMMIT`), simulan por
   defecto, aplican en una transacción con `--ejecutar` y verifican el resultado
   (`CUADRA` / `NO CUADRA`).

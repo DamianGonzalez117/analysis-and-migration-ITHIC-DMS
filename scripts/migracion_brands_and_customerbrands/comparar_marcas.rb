@@ -24,14 +24,16 @@ module MigracionMarcas
       base = nil
       begin
         base = conexion
+        subsidiaria = subsidiaria_archivo(base)
+        puts "Subsidiaria del archivo: #{subsidiaria[:numero]} #{subsidiaria[:nombre]} (#{subsidiaria[:id]})"
         registros_marcas = marcas
-        registros_dsm = dsm(base)
+        registros_dsm = dsm(base, subsidiaria[:id])
         comparacion = comparar(registros_marcas, registros_dsm)
         detalle = detalle_faltantes(base, registros_marcas, comparacion[:faltan])
 
         imprimir_comparacion(comparacion)
         imprimir_detalle_faltantes(detalle)
-        if shared_nacional(base, CLIENTE_POSADAS).nil?
+        if subsidiaria_nacional?(subsidiaria) && shared_nacional(base, CLIENTE_POSADAS).nil?
           puts "\nAviso: el cliente #{CLIENTE_POSADAS} no tiene shared_customer en NACIONAL."
           puts "Por eso los 5 sub_brands de Posadas no aparecerán en subsidiary_number = 0."
         end
@@ -48,7 +50,7 @@ module MigracionMarcas
           puts "     bundle exec ruby scripts/migracion_brands_and_customerbrands/cuadrar_marcas.rb"
         end
 
-        ruta = escribir_reporte_comparacion(base, comparacion, detalle)
+        ruta = escribir_reporte_comparacion(base, comparacion, detalle, subsidiaria)
         puts "\nReporte: #{ruta}"
         cuadra = comparacion[:faltan].empty? && comparacion[:sobran].empty? && comparacion[:duplicados_dsm].empty?
         puts(cuadra ? "Resultado: CUADRA" : "Resultado: NO CUADRA")
