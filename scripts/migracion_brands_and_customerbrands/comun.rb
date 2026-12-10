@@ -76,10 +76,16 @@ module MigracionMarcas
     select
            upper(replace(cast(sb.sub_brand_id as varchar), '-', '')) sub_brand
            ,sb.external_id, sb.bra_id_external , sb.name sub_name, sb.short_name sb_short_name, sub.subsidiary_number, sub.name subsidiary_name
+           ,cb.customer_id, cu.name customer_name
+           ,cb.subsidiary_id customer_brand_subsidiary_id
+           ,own.subsidiary_number customer_brand_subsidiary_number
+           ,own.name customer_brand_subsidiary_name
     from core.sub_brands sb
     inner join core.customers_brands cb on sb.customer_brand_id = cb.customer_brand_id
     inner join core.shared_customers sc  on cb.customer_id = sc.customer_id
     inner join core.subsidiaries sub on sc.subsidiary_id = sub.subsidiary_id
+    left join core.customers cu on cb.customer_id = cu.customer_id
+    left join core.subsidiaries own on cb.subsidiary_id = own.subsidiary_id
     inner join core.relation_states_object_status re on sb.object_status_id = re.object_status_id
     where 1 = 1
     and sc.subsidiary_id = $1
@@ -307,9 +313,35 @@ module MigracionMarcas
       unicos_dsm: ext_dsm.uniq.size,
       faltan: faltan.sort_by(&:to_i),
       sobran: sobran.sort_by(&:to_i),
+      sobrantes: desglosar_sobrantes(registros_dsm, sobran),
       duplicados_dsm: ext_dsm.tally.select { |_clave, cantidad| cantidad > 1 },
       diferencias: diferencias
     }
+  end
+
+  def desglosar_sobrantes(registros_dsm, sobran)
+    externos = sobran.to_set
+    filas = registros_dsm.select { |fila| externos.include?(fila["EXTERNAL_ID"]) }
+    propias, compartidas = filas.partition do |fila|
+      fila["CUSTOMER_BRAND_SUBSIDIARY_NUMBER"].to_s == fila["SUBSIDIARY_NUMBER"].to_s
+    end
+
+    {
+      propias: propias,
+      compartidas: compartidas.group_by do |fila|
+        [fila["CUSTOMER_BRAND_SUBSIDIARY_NUMBER"], fila["CUSTOMER_BRAND_SUBSIDIARY_NAME"]]
+      end
+    }
+  end
+
+  def filas_sobrantes(sobrantes)
+    return [] if sobrantes.nil?
+
+    propias = sobrantes[:propias].map { |fila| [fila, "PROPIA"] }
+    compartidas = sobrantes[:compartidas].flat_map do |_subsidiaria, filas|
+      filas.map { |fila| [fila, "COMPARTIDA"] }
+    end
+    propias + compartidas
   end
 
   def uuid(valor)
@@ -861,8 +893,9 @@ module MigracionMarcas
     puts "Marcas.txt: #{comparacion[:total_marcas]} registros (#{comparacion[:unicos_marcas]} external_id únicos)"
     puts "DSM (consulta): #{comparacion[:total_dsm]} registros (#{comparacion[:unicos_dsm]} external_id únicos)"
     faltantes = comparacion[:faltan]
-    puts "Faltan en DSM: #{faltantes.size}#{faltantes.empty? ? '' : " -> #{faltantes.join(', ')}"}"
+    puts "Faltan en DSM (BRA_ID_PK): #{faltantes.size}#{faltantes.empty? ? '' : " -> #{faltantes.join(', ')}"}"
     puts "Sobran en DSM: #{comparacion[:sobran].size}"
+    imprimir_sobrantes(comparacion[:sobrantes])
     duplicados = comparacion[:duplicados_dsm]
     if duplicados.empty?
       puts "external_id duplicados en DSM: 0"
@@ -870,6 +903,21 @@ module MigracionMarcas
       puts "external_id duplicados en DSM: #{duplicados.map { |externo, cantidad| "#{externo} (#{cantidad})" }.join(', ')}"
     end
     puts "Diferencias de nombre/short_name: #{comparacion[:diferencias].size}"
+  end
+
+  def imprimir_sobrantes(sobrantes)
+    return if sobrantes.nil?
+
+    propias = sobrantes[:propias]
+    compartidas = sobrantes[:compartidas]
+    puts "  Propias de la subsidiaria (en DSM, no en Marcas.txt): #{propias.size}" unless propias.empty?
+    return if compartidas.empty?
+
+    total = compartidas.values.sum(&:size)
+    puts "  Compartidas desde otras subsidiarias (visibles por shared_customer): #{total}"
+    compartidas.sort_by { |(numero, _nombre), filas| [-filas.size, numero.to_i] }.each do |(numero, nombre), filas|
+      puts "    - #{numero} #{nombre}: #{filas.size}"
+    end
   end
 
   def detalle_faltantes(base, registros_marcas, faltan)
@@ -1001,6 +1049,17 @@ module MigracionMarcas
       end
     end
 
+    csv_sobrantes = File.join(DIR_REPORTES, "sobrantes_en_dsm.csv")
+    CSV.open(csv_sobrantes, "w") do |csv|
+      csv << %w[CLASIFICACION EXTERNAL_ID SUB_BRAND SB_NAME SB_SHORT_NAME SUBSIDIARY_NUMBER SUBSIDIARY_NAME CUSTOMER_ID CUSTOMER_NAME CUSTOMER_SUBSIDIARY]
+      filas_sobrantes(comparacion[:sobrantes]).each do |fila, clasificacion|
+        customer_subsidiary = [fila["SUBSIDIARY_NUMBER"], fila["SUBSIDIARY_NAME"]].compact.join(" ")
+        csv << [clasificacion, fila["EXTERNAL_ID"], uuid(fila["SUB_BRAND"]), fila["SUB_NAME"], fila["SB_SHORT_NAME"],
+                fila["CUSTOMER_BRAND_SUBSIDIARY_NUMBER"], fila["CUSTOMER_BRAND_SUBSIDIARY_NAME"],
+                fila["CUSTOMER_ID"], fila["CUSTOMER_NAME"], customer_subsidiary]
+      end
+    end
+
     lineas = []
     lineas << "# Comparación de marcas/submarcas ITHIC vs DSM"
     lineas << ""
@@ -1028,6 +1087,15 @@ module MigracionMarcas
     lineas << "## Resultado: #{cuadra ? 'CUADRA' : 'NO CUADRA'}"
     lineas << ""
 
+    lineas << "## BRA_ID_PK faltantes en DSM"
+    lineas << ""
+    if comparacion[:faltan].empty?
+      lineas << "Sin faltantes."
+    else
+      lineas << comparacion[:faltan].join(", ")
+    end
+    lineas << ""
+
     lineas << "## external_id faltantes en DSM"
     lineas << ""
     lineas << "| bra_id_external | external_id | sub_brand | Nombre | Short | Subsidiaria | Situación | Qué hacer |"
@@ -1037,6 +1105,47 @@ module MigracionMarcas
                 "#{d[:short_name]} | #{d[:subsidiary_number]} #{d[:subsidiary_name]} | #{d[:situacion]} | #{d[:sugerencia]} |"
     end
     lineas << ""
+
+    sobrantes = comparacion[:sobrantes]
+    if sobrantes && !comparacion[:sobran].empty?
+      propias = sobrantes[:propias]
+      compartidas = sobrantes[:compartidas]
+      lineas << "## Por qué sobran #{comparacion[:sobran].size} sub_brands en DSM"
+      lineas << ""
+      lineas << "La consulta filtra por `shared_customers.subsidiary_id = #{numero}`, es decir, por la visibilidad del cliente en la subsidiaria. Por eso incluye marcas cuyo `customers_brands.subsidiary_id` pertenece a otra subsidiaria."
+      lineas << ""
+
+      unless propias.empty?
+        nombre_subsidiaria = subsidiaria ? "#{subsidiaria[:numero]} #{subsidiaria[:nombre]}" : "la subsidiaria"
+        lineas << "### Propias de #{nombre_subsidiaria}: #{propias.size}"
+        lineas << ""
+        lineas << "Tienen `customers_brands.subsidiary_id` de la misma subsidiaria, pero su `external_id` no aparece en `Marcas.txt`. Conviene revisarlas."
+        lineas << ""
+        lineas << "| external_id | sub_brand | Nombre | Short | Cliente |"
+        lineas << "| ---: | --- | --- | --- | --- |"
+        propias.each do |fila|
+          lineas << "| #{fila['EXTERNAL_ID']} | #{uuid(fila['SUB_BRAND'])} | #{fila['SUB_NAME']} | #{fila['SB_SHORT_NAME']} | #{fila['CUSTOMER_NAME']} |"
+        end
+        lineas << ""
+      end
+
+      unless compartidas.empty?
+        total = compartidas.values.sum(&:size)
+        lineas << "### Compartidas desde otras subsidiarias: #{total}"
+        lineas << ""
+        lineas << "Se ven en esta subsidiaria porque su cliente tiene `shared_customer` en ella; no son altas pendientes. Su `customers_brands.subsidiary_id` es de otra subsidiaria:"
+        lineas << ""
+        lineas << "| Subsidiaria dueña | Cantidad |"
+        lineas << "| --- | ---: |"
+        compartidas.sort_by { |(numero_dueno, _nombre), filas| [-filas.size, numero_dueno.to_i] }.each do |(numero_dueno, nombre_dueno), filas|
+          lineas << "| #{numero_dueno} #{nombre_dueno} | #{filas.size} |"
+        end
+        lineas << ""
+      end
+
+      lineas << "Detalle completo en `sobrantes_en_dsm.csv`."
+      lineas << ""
+    end
 
     coincidencias = detalle.select { |d| d[:coincidencias_marcas].any? }
     unless coincidencias.empty?
@@ -1088,9 +1197,35 @@ module MigracionMarcas
     lineas << ""
     lineas << "- `faltantes_en_dsm.csv`"
     lineas << "- `diferencias_nombres.csv`"
+    lineas << "- `sobrantes_en_dsm.csv`"
     lineas << ""
 
+    unless comparacion[:faltan].empty?
+      sin_archivo = detalle.reject { |d| d[:en_archivos] }.map { |d| d[:external_id] }
+      lineas << "## Siguiente paso"
+      lineas << ""
+      if sin_archivo.empty?
+        lineas << "1. Los faltantes ya están en `customer_brands.txt` y `sub_brands.txt`."
+      else
+        lineas << "1. Agrega a `customer_brands.txt` y `sub_brands.txt` (BRA_ID_PK):"
+        lineas << ""
+        lineas << "   #{sin_archivo.join(', ')}"
+      end
+      lineas << ""
+      lineas << "2. Genera los scripts para cuadrar marcas con:"
+      lineas << ""
+      lineas << "   `bundle exec ruby scripts/migracion_brands_and_customerbrands/cuadrar_marcas.rb`"
+      lineas << ""
+    end
+
     ruta = File.join(DIR_REPORTES, "comparacion_marcas.md")
+    lineas << "## Reporte"
+    lineas << ""
+    lineas << "`#{ruta}`"
+    lineas << ""
+    lineas << "Resultado: #{cuadra ? 'CUADRA' : 'NO CUADRA'}"
+    lineas << ""
+
     File.write(ruta, lineas.join("\n") + "\n")
     ruta
   end

@@ -44,7 +44,7 @@ module MigracionMarcas
           if sin_archivo.empty?
             puts "  1. Los faltantes ya están en customer_brands.txt y sub_brands.txt."
           else
-            puts "  1. Agrega a customer_brands.txt y sub_brands.txt: #{sin_archivo.join(', ')}"
+            puts "  1. Agrega a customer_brands.txt y sub_brands.txt (BRA_ID_PK): #{sin_archivo.join(', ')}"
           end
           puts "  2. Genera los scripts para cuadrar marcas con:"
           puts "     bundle exec ruby scripts/migracion_brands_and_customerbrands/cuadrar_marcas.rb"
